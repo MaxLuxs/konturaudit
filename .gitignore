@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+konturaudit-report.json
+konturaudit-report.md
+*.egg-info/
+.venv/

@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""KonturAudit CLI: scan a local repository and write JSON/Markdown reports."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+VERSION = "0.1.0"
+SECRET_TOOLS = ("gitleaks", "trufflehog", "detect-secrets")
+DEP_TOOLS = ("osv-scanner", "trivy", "grype")
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".gradle",
+    "build",
+    "dist",
+    "out",
+    "coverage",
+    ".idea",
+    ".venv",
+    "venv",
+    "__pycache__",
+}
+LOCAL_LLM_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def run_cmd(args: list[str], cwd: Path | None = None, timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def redact_text(value: str) -> str:
+    if not value:
+        return value
+    if len(value) <= 8:
+        return "[redacted]"
+    return value[:2] + "…" + "[redacted]"
+
+
+def strip_secrets(obj: Any) -> Any:
+    secret_keys = {
+        "secret",
+        "Secret",
+        "match",
+        "Match",
+        "Raw",
+        "raw",
+        "RawV2",
+        "Redacted",
+        "line",
+        "Line",
+        "Offender",
+        "offender",
+    }
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in secret_keys and isinstance(v, str):
+                out[k] = redact_text(v)
+            else:
+                out[k] = strip_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [strip_secrets(x) for x in obj]
+    return obj
+
+
+def add_finding(findings: list[dict[str, Any]], **kwargs: Any) -> None:
+    findings.append(
+        {
+            "scanner": kwargs.get("scanner"),
+            "severity": kwargs.get("severity", "medium"),
+            "rule": kwargs.get("rule"),
+            "path": kwargs.get("path"),
+            "message": kwargs.get("message"),
+        }
+    )
+
+
+def scan_secrets(repo: Path, findings: list[dict[str, Any]], tools: dict[str, Any]) -> None:
+    present = [name for name in SECRET_TOOLS if which(name)]
+    tools["secret_scan"] = {
+        "looked_for": list(SECRET_TOOLS),
+        "found": present,
+        "ran": [],
+        "missing": [name for name in SECRET_TOOLS if name not in present],
+    }
+    if not present:
+        tools["secret_scan"]["status"] = "missing"
+        return
+
+    if "gitleaks" in present:
+        proc = run_cmd(
+            [
+                "gitleaks",
+                "detect",
+                "--source",
+                str(repo),
+                "--report-format",
+                "json",
+                "--report-path",
+                "-",
+                "--no-banner",
+                "--exit-code",
+                "0",
+            ]
+        )
+        tools["secret_scan"]["ran"].append("gitleaks")
+        payload = proc.stdout.strip()
+        leaks: list[Any] = []
+        if payload:
+            try:
+                parsed = json.loads(payload)
+                leaks = parsed if isinstance(parsed, list) else parsed.get("findings") or []
+            except json.JSONDecodeError:
+                tools["secret_scan"]["gitleaks_error"] = "could not parse JSON output"
+        for leak in leaks:
+            if not isinstance(leak, dict):
+                continue
+            add_finding(
+                findings,
+                scanner="gitleaks",
+                severity="high",
+                rule=leak.get("RuleID") or leak.get("Description") or "secret",
+                path=leak.get("File") or leak.get("file"),
+                message="Secret scanner reported a finding",
+            )
+
+    if "trufflehog" in present:
+        proc = run_cmd(["trufflehog", "filesystem", str(repo), "--json", "--no-update"])
+        tools["secret_scan"]["ran"].append("trufflehog")
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            meta = item.get("SourceMetadata", {}).get("Data", {})
+            path = None
+            fs = meta.get("Filesystem") or meta.get("Git") or {}
+            path = fs.get("file") or fs.get("File")
+            add_finding(
+                findings,
+                scanner="trufflehog",
+                severity="high",
+                rule=item.get("DetectorName") or "secret",
+                path=path,
+                message="Secret scanner reported a finding",
+            )
+
+    if "detect-secrets" in present:
+        proc = run_cmd(["detect-secrets", "scan", str(repo)])
+        tools["secret_scan"]["ran"].append("detect-secrets")
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        results = parsed.get("results") or {}
+        for path, items in results.items():
+            for item in items:
+                add_finding(
+                    findings,
+                    scanner="detect-secrets",
+                    severity="high",
+                    rule=item.get("type") or "secret",
+                    path=path,
+                    message="Secret scanner reported a finding",
+                )
+
+    tools["secret_scan"]["status"] = "ran"
+
+
+def npm_audit_fallback(repo: Path, findings: list[dict[str, Any]], tools: dict[str, Any]) -> bool:
+    npm = which("npm")
+    lockfiles = list(repo.rglob("package-lock.json"))
+    lockfiles = [p for p in lockfiles if not any(part in SKIP_DIRS for part in p.parts)]
+    if not npm or not lockfiles:
+        return False
+    tools["dependency_scan"]["fallback"] = "npm-audit"
+    tools["dependency_scan"]["ran"].append("npm-audit")
+    for lock in lockfiles[:20]:
+        proc = run_cmd(["npm", "audit", "--json", "--omit=dev"], cwd=lock.parent, timeout=180)
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            continue
+        vulns = parsed.get("vulnerabilities") or {}
+        for name, info in vulns.items():
+            if not isinstance(info, dict):
+                continue
+            sev = str(info.get("severity") or "medium").lower()
+            if sev == "moderate":
+                sev = "medium"
+            add_finding(
+                findings,
+                scanner="npm-audit",
+                severity=sev if sev in {"low", "medium", "high", "critical"} else "medium",
+                rule=name,
+                path=str(lock.relative_to(repo)),
+                message=f"npm audit reported {sev} severity for a dependency",
+            )
+    return True
+
+
+def scan_dependencies(repo: Path, findings: list[dict[str, Any]], tools: dict[str, Any]) -> None:
+    present = [name for name in DEP_TOOLS if which(name)]
+    tools["dependency_scan"] = {
+        "looked_for": list(DEP_TOOLS) + ["npm-audit"],
+        "found": present,
+        "ran": [],
+        "missing": [name for name in DEP_TOOLS if name not in present],
+    }
+    if "osv-scanner" in present:
+        proc = run_cmd(["osv-scanner", "--format", "json", "-r", str(repo)], timeout=300)
+        tools["dependency_scan"]["ran"].append("osv-scanner")
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        for result in parsed.get("results") or []:
+            source = (result.get("source") or {}).get("path")
+            for pkg in result.get("packages") or []:
+                pkg_name = ((pkg.get("package") or {}).get("name")) or "package"
+                for vuln in pkg.get("vulnerabilities") or []:
+                    add_finding(
+                        findings,
+                        scanner="osv-scanner",
+                        severity="high",
+                        rule=vuln.get("id") or pkg_name,
+                        path=source,
+                        message=f"OSV reported a vulnerability in {pkg_name}",
+                    )
+        tools["dependency_scan"]["status"] = "ran"
+        return
+
+    if "trivy" in present:
+        proc = run_cmd(["trivy", "fs", "--format", "json", "--quiet", str(repo)], timeout=300)
+        tools["dependency_scan"]["ran"].append("trivy")
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        for result in parsed.get("Results") or []:
+            target = result.get("Target")
+            for vuln in result.get("Vulnerabilities") or []:
+                sev = str(vuln.get("Severity") or "medium").lower()
+                add_finding(
+                    findings,
+                    scanner="trivy",
+                    severity=sev if sev in {"low", "medium", "high", "critical"} else "medium",
+                    rule=vuln.get("VulnerabilityID") or "vuln",
+                    path=target,
+                    message="Trivy reported a vulnerability",
+                )
+        tools["dependency_scan"]["status"] = "ran"
+        return
+
+    if "grype" in present:
+        proc = run_cmd(["grype", f"dir:{repo}", "-o", "json"], timeout=300)
+        tools["dependency_scan"]["ran"].append("grype")
+        try:
+            parsed = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            parsed = {}
+        for match in parsed.get("matches") or []:
+            vuln = match.get("vulnerability") or {}
+            artifact = match.get("artifact") or {}
+            sev = str(vuln.get("severity") or "medium").lower()
+            add_finding(
+                findings,
+                scanner="grype",
+                severity=sev if sev in {"low", "medium", "high", "critical", "negligible"} else "medium",
+                rule=vuln.get("id") or artifact.get("name") or "vuln",
+                path=artifact.get("name"),
+                message="Grype reported a vulnerability",
+            )
+        tools["dependency_scan"]["status"] = "ran"
+        return
+
+    if npm_audit_fallback(repo, findings, tools):
+        tools["dependency_scan"]["status"] = "ran-equivalent"
+        return
+
+    tools["dependency_scan"]["status"] = "missing"
+
+
+def iter_files(repo: Path):
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            yield Path(root) / name
+
+
+def scan_config(repo: Path, findings: list[dict[str, Any]], tools: dict[str, Any]) -> None:
+    tools["config_check"] = {"status": "ran", "ran": ["builtin-config"]}
+    sensitive_names = {
+        ".env",
+        ".env.local",
+        ".env.production",
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        "service-account.json",
+    }
+    compose_names = {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
+
+    gitignore = repo / ".gitignore"
+    gitignore_text = gitignore.read_text(encoding="utf-8", errors="replace") if gitignore.is_file() else ""
+    if ".env" not in gitignore_text:
+        add_finding(
+            findings,
+            scanner="config",
+            severity="medium",
+            rule="gitignore-env",
+            path=".gitignore" if gitignore.is_file() else None,
+            message=".gitignore does not mention .env",
+        )
+
+    tracked: set[str] = set()
+    proc = run_cmd(["git", "-C", str(repo), "ls-files"])
+    if proc.returncode == 0:
+        tracked = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+    for path in iter_files(repo):
+        rel = str(path.relative_to(repo))
+        name = path.name
+        if name in sensitive_names or name.endswith(".pem") or name.endswith(".p12"):
+            add_finding(
+                findings,
+                scanner="config",
+                severity="high" if rel in tracked or name.startswith(".env") else "medium",
+                rule="sensitive-file",
+                path=rel,
+                message="Sensitive filename present in the tree",
+            )
+        if name in compose_names:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?i)(password|secret|api[_-]?key)\s*[:=]", text):
+                add_finding(
+                    findings,
+                    scanner="config",
+                    severity="medium",
+                    rule="compose-inline-secret",
+                    path=rel,
+                    message="Compose file contains inline credential-like keys",
+                )
+            if "privileged: true" in text:
+                add_finding(
+                    findings,
+                    scanner="config",
+                    severity="high",
+                    rule="compose-privileged",
+                    path=rel,
+                    message="Compose file enables privileged mode",
+                )
+        if name in {"Dockerfile", "dockerfile"}:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?im)^USER\s+root\s*$", text) or not re.search(r"(?im)^USER\s+", text):
+                add_finding(
+                    findings,
+                    scanner="config",
+                    severity="low",
+                    rule="dockerfile-user",
+                    path=rel,
+                    message="Dockerfile does not set a non-root USER",
+                )
+
+
+def local_llm_base() -> str | None:
+    for key in ("KONTURAUDIT_LLM_URL", "OLLAMA_HOST"):
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        if "://" not in raw:
+            raw = "http://" + raw
+        parsed = urlparse(raw)
+        if parsed.hostname in LOCAL_LLM_HOSTS:
+            return raw.rstrip("/")
+    # default local Ollama only if it answers
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.4) as resp:
+            if resp.status == 200:
+                return "http://127.0.0.1:11434"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    return None
+
+
+def explain_with_local_llm(report: dict[str, Any]) -> dict[str, Any]:
+    base = local_llm_base()
+    info: dict[str, Any] = {"used": False, "endpoint": None, "note": "no local model endpoint configured"}
+    if not base:
+        return info
+    info["endpoint"] = base
+    summary = {
+        "result": report["result"],
+        "finding_count": len(report["findings"]),
+        "tools": {k: v.get("status") for k, v in report["tools"].items()},
+        "findings": [
+            {"severity": f.get("severity"), "rule": f.get("rule"), "path": f.get("path"), "scanner": f.get("scanner")}
+            for f in report["findings"][:50]
+        ],
+    }
+    prompt = (
+        "Explain these local security scan results for a developer. "
+        "Do not invent findings. Do not claim certification or that the project is safe. "
+        "Pass/fail comes only from scanners.\n"
+        + json.dumps(summary, ensure_ascii=False)
+    )
+    try:
+        if "11434" in base or base.endswith("/api") or "ollama" in base:
+            req = urllib.request.Request(
+                base.rstrip("/") + "/api/generate",
+                data=json.dumps({"model": os.environ.get("KONTURAUDIT_LLM_MODEL", "llama3.2"), "prompt": prompt, "stream": False}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode())
+            text = body.get("response") or ""
+        else:
+            req = urllib.request.Request(
+                base.rstrip("/") + "/v1/chat/completions",
+                data=json.dumps(
+                    {
+                        "model": os.environ.get("KONTURAUDIT_LLM_MODEL", "local"),
+                        "messages": [{"role": "user", "content": prompt}],
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode())
+            text = (((body.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        info["used"] = True
+        info["note"] = "local model explanation only; result is from scanners"
+        info["explanation"] = text.strip()
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, KeyError) as exc:
+        info["note"] = f"local endpoint present but explanation failed: {type(exc).__name__}"
+    return info
+
+
+def decide_result(findings: list[dict[str, Any]], tools: dict[str, Any]) -> str:
+    missing = []
+    if tools.get("secret_scan", {}).get("status") == "missing":
+        missing.append("secret_scan")
+    dep_status = tools.get("dependency_scan", {}).get("status")
+    if dep_status == "missing":
+        missing.append("dependency_scan")
+    high = [f for f in findings if str(f.get("severity")).lower() in {"high", "critical"}]
+    if high:
+        return "fail"
+    if missing:
+        return "incomplete"
+    return "pass"
+
+
+def write_markdown(report: dict[str, Any], path: Path) -> None:
+    lines = [
+        "# KonturAudit report",
+        "",
+        f"- Target: `{report['target']}`",
+        f"- Time: {report['generated_at']}",
+        f"- Result: **{report['result']}**",
+        f"- Findings: {len(report['findings'])}",
+        "",
+        "This is an automated local scan. It is not a certification and does not mean the project is safe for any particular use.",
+        "",
+        "## Tools",
+        "",
+    ]
+    for name, info in report["tools"].items():
+        status = info.get("status")
+        ran = ", ".join(info.get("ran") or []) or "none"
+        missing = ", ".join(info.get("missing") or []) or "none"
+        lines.append(f"- `{name}`: {status}; ran: {ran}; missing: {missing}")
+    lines += ["", "## Findings", ""]
+    if not report["findings"]:
+        lines.append("No findings recorded.")
+    else:
+        for item in report["findings"]:
+            loc = item.get("path") or "-"
+            lines.append(
+                f"- [{item.get('severity')}] {item.get('scanner')} `{item.get('rule')}` @ `{loc}` — {item.get('message')}"
+            )
+    llm = report.get("llm") or {}
+    lines += ["", "## Local model", ""]
+    if llm.get("used"):
+        lines.append(llm.get("explanation") or "")
+    else:
+        lines.append(llm.get("note") or "not used")
+    lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def scan(repo: Path, out_json: Path, out_md: Path) -> dict[str, Any]:
+    findings: list[dict[str, Any]] = []
+    tools: dict[str, Any] = {}
+    scan_secrets(repo, findings, tools)
+    scan_dependencies(repo, findings, tools)
+    scan_config(repo, findings, tools)
+    report: dict[str, Any] = {
+        "tool": "konturaudit",
+        "version": VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "target": str(repo),
+        "result": decide_result(findings, tools),
+        "tools": tools,
+        "findings": findings,
+        "disclaimer": "Automated local scan. Not a certification.",
+    }
+    report["llm"] = explain_with_local_llm(report)
+    out_json.write_text(json.dumps(strip_secrets(report), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_markdown(report, out_md)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="konturaudit", description="Self-hosted local security review")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    scan_p = sub.add_parser("scan", help="Scan a local repository path")
+    scan_p.add_argument("path", help="Path to a local repository")
+    scan_p.add_argument("--json", dest="json_path", default="konturaudit-report.json")
+    scan_p.add_argument("--md", dest="md_path", default="konturaudit-report.md")
+    args = parser.parse_args(argv)
+
+    if args.cmd == "scan":
+        repo = Path(args.path).expanduser().resolve()
+        if not repo.is_dir():
+            print(f"not a directory: {repo}", file=sys.stderr)
+            return 2
+        json_path = Path(args.json_path).expanduser().resolve()
+        md_path = Path(args.md_path).expanduser().resolve()
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        report = scan(repo, json_path, md_path)
+        print(f"result={report['result']} findings={len(report['findings'])}")
+        print(f"json={json_path}")
+        print(f"md={md_path}")
+        return 0 if report["result"] == "pass" else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
